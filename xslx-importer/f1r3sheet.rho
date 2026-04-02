@@ -1,0 +1,209 @@
+// F1R3Sheet — Spreadsheet Storage Contract
+// Stores parsed spreadsheet data in RSpace as a nested map structure:
+//   @{sheetCh}!({"meta": {...}, "cells": {row_idx: {col_idx: value, ...}, ...}})
+//
+// Channel naming convention:
+//   @{"f1r3sheet:sheets"}                — registry of all uploaded sheets
+//   @{"f1r3sheet:data:<sheet_name>"}     — cell data for a specific sheet
+//   @{"f1r3sheet:meta:<sheet_name>"}     — metadata (dimensions, col headers, upload time)
+
+// ─── Sheet Registry ─────────────────────────────────────────────────────────
+// Maintains a Set (as a map name->true) of all uploaded sheet names.
+
+contract @{"f1r3sheet:registry:init"}(_) = {
+  @{"f1r3sheet:sheets"}!({})
+} |
+
+contract @{"f1r3sheet:registry:register"}(@name, ack) = {
+  for (@registry <<- @{"f1r3sheet:sheets"}) {
+    @{"f1r3sheet:sheets"}!(registry.set(name, true)) |
+    ack!(true)
+  }
+} |
+
+contract @{"f1r3sheet:registry:list"}(ret) = {
+  for (@registry <<- @{"f1r3sheet:sheets"}) {
+    ret!(registry.keys())
+  }
+} |
+
+// ─── Sheet Upload ───────────────────────────────────────────────────────────
+// Accepts a fully-parsed sheet as a rholang map and persists it.
+// @param name   : String — logical name for the sheet
+// @param meta   : Map    — {"rows": Int, "cols": Int, "headers": Map}
+// @param cells  : Map    — {row_idx: {col_idx: value, ...}, ...}
+//                          row_idx and col_idx are 0-based Ints
+// @param ack    : Name   — acknowledgement channel
+
+contract @{"f1r3sheet:upload"}(@name, @meta, @cells, ack) = {
+  @{["f1r3sheet:data", name]}!(cells) |
+  @{["f1r3sheet:meta", name]}!(meta) |
+  @{"f1r3sheet:registry:register"}!(name, *ack)
+} |
+
+// ─── Cell Query ─────────────────────────────────────────────────────────────
+// Retrieves a single cell value.
+// @param name : String — sheet name
+// @param row  : Int    — 0-based row index
+// @param col  : Int    — 0-based column index
+// @param ret  : Name   — return channel
+
+contract @{"f1r3sheet:query:cell"}(@name, @row, @col, ret) = {
+  for (@cells <<- @{["f1r3sheet:data", name]}) {
+    match cells.get(row) {
+      Nil    => { ret!({"error": "row_not_found", "row": row}) }
+      rowMap => {
+        match rowMap.get(col) {
+          Nil   => { ret!({"error": "cell_not_found", "row": row, "col": col}) }
+          value => { ret!({"value": value, "row": row, "col": col}) }
+        }
+      }
+    }
+  }
+} |
+
+// ─── Row Query ──────────────────────────────────────────────────────────────
+// Retrieves all cells in a given row as a map {col_idx: value}.
+// @param name : String — sheet name
+// @param row  : Int    — 0-based row index
+// @param ret  : Name   — return channel
+
+contract @{"f1r3sheet:query:row"}(@name, @row, ret) = {
+  for (@cells <<- @{["f1r3sheet:data", name]}) {
+    match cells.get(row) {
+      Nil    => { ret!({"error": "row_not_found", "row": row}) }
+      rowMap => { ret!({"row": row, "data": rowMap}) }
+    }
+  }
+} |
+
+// ─── Column Query ───────────────────────────────────────────────────────────
+// Retrieves all cells in a given column across all rows.
+// Returns a map {row_idx: value} for every row that has data in that column.
+// @param name : String — sheet name
+// @param col  : Int    — 0-based column index
+// @param ret  : Name   — return channel
+
+contract @{"f1r3sheet:query:col"}(@name, @col, ret) = {
+  for (@cells <<- @{["f1r3sheet:data", name]}) {
+    // fold over all rows, collecting values at the target column
+    new loop, acc in {
+      acc!({}) |
+      @{"f1r3sheet:internal:col_fold"}!(cells.keys().toList(), cells, col, *acc, *ret)
+    }
+  }
+} |
+
+// Internal helper: fold over row keys to extract a column slice
+contract @{"f1r3sheet:internal:col_fold"}(@keys, @cells, @col, acc, ret) = {
+  match keys {
+    []          => { for (@result <- acc) { ret!({"col": col, "data": result}) } }
+    [hd, ...tl] => {
+      for (@current <- acc) {
+        match cells.get(hd) {
+          Nil    => {
+            acc!(current) |
+            @{"f1r3sheet:internal:col_fold"}!(tl, cells, col, *acc, *ret)
+          }
+          rowMap => {
+            match rowMap.get(col) {
+              Nil   => {
+                acc!(current) |
+                @{"f1r3sheet:internal:col_fold"}!(tl, cells, col, *acc, *ret)
+              }
+              value => {
+                acc!(current.set(hd, value)) |
+                @{"f1r3sheet:internal:col_fold"}!(tl, cells, col, *acc, *ret)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+} |
+
+// ─── Range Query ────────────────────────────────────────────────────────────
+// Retrieves a rectangular sub-region of the sheet.
+// @param name    : String
+// @param rowFrom : Int — inclusive start row
+// @param rowTo   : Int — inclusive end row
+// @param colFrom : Int — inclusive start col
+// @param colTo   : Int — inclusive end col
+// @param ret     : Name
+
+contract @{"f1r3sheet:query:range"}(@name, @rowFrom, @rowTo, @colFrom, @colTo, ret) = {
+  for (@cells <<- @{["f1r3sheet:data", name]}) {
+    new loop, acc in {
+      acc!({}) |
+      @{"f1r3sheet:internal:range_fold"}!(
+        rowFrom, rowTo, colFrom, colTo, cells, *acc, *ret
+      )
+    }
+  }
+} |
+
+contract @{"f1r3sheet:internal:range_fold"}(
+  @row, @rowTo, @colFrom, @colTo, @cells, acc, ret
+) = {
+  if (row > rowTo) {
+    for (@result <- acc) {
+      ret!({"rowFrom": rowFrom, "rowTo": rowTo,
+            "colFrom": colFrom, "colTo": colTo, "data": result})
+    }
+  } else {
+    for (@current <- acc) {
+      match cells.get(row) {
+        Nil    => {
+          acc!(current) |
+          @{"f1r3sheet:internal:range_fold"}!(
+            row + 1, rowTo, colFrom, colTo, cells, *acc, *ret
+          )
+        }
+        rowMap => {
+          new colLoop, rowAcc in {
+            rowAcc!({}) |
+            @{"f1r3sheet:internal:col_range_fold"}!(
+              colFrom, colTo, rowMap, *rowAcc, *colLoop
+            ) |
+            for (@rowSlice <- colLoop) {
+              acc!(current.set(row, rowSlice)) |
+              @{"f1r3sheet:internal:range_fold"}!(
+                row + 1, rowTo, colFrom, colTo, cells, *acc, *ret
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+} |
+
+contract @{"f1r3sheet:internal:col_range_fold"}(
+  @col, @colTo, @rowMap, acc, ret
+) = {
+  if (col > colTo) {
+    for (@result <- acc) { ret!(result) }
+  } else {
+    for (@current <- acc) {
+      match rowMap.get(col) {
+        Nil   => {
+          acc!(current) |
+          @{"f1r3sheet:internal:col_range_fold"}!(col + 1, colTo, rowMap, *acc, *ret)
+        }
+        value => {
+          acc!(current.set(col, value)) |
+          @{"f1r3sheet:internal:col_range_fold"}!(col + 1, colTo, rowMap, *acc, *ret)
+        }
+      }
+    }
+  }
+} |
+
+// ─── Metadata Query ─────────────────────────────────────────────────────────
+
+contract @{"f1r3sheet:query:meta"}(@name, ret) = {
+  for (@meta <<- @{["f1r3sheet:meta", name]}) {
+    ret!(meta)
+  }
+}

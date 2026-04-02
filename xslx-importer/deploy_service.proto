@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package casper.v1;
+
+// Minimal DeployService definition for F1R3Node Shard interaction.
+// In production, use the full proto from the f1r3node repo.
+
+service DeployService {
+  // Deploy rholang source code to the shard
+  rpc DoDeploy(DeployDataProto)         returns (DeployResponse);
+  // Propose a new block containing pending deploys
+  rpc CreateBlock(ProposeRequest)        returns (ProposeResponse);
+  // Listen on a channel for data (exploratory deploy)
+  rpc ListeningNameData(DataAtNameQuery) returns (ListeningNameDataResponse);
+}
+
+message DeployDataProto {
+  string term                    = 1;   // rholang source
+  int64  timestamp               = 2;
+  int64  phlo_price              = 3;
+  int64  phlo_limit              = 4;
+  int64  valid_after_block_number = 5;
+  string deployer                = 6;   // hex-encoded public key
+  string sig                     = 7;   // hex-encoded signature
+  string sig_algorithm           = 8;   // "secp256k1"
+}
+
+message DeployResponse {
+  oneof message {
+    DeployResult result = 1;
+    ServiceError error  = 2;
+  }
+}
+
+message DeployResult {
+  string deploy_id = 1;
+}
+
+message ProposeRequest {}
+
+message ProposeResponse {
+  oneof message {
+    ProposeResult result = 1;
+    ServiceError  error  = 2;
+  }
+}
+
+message ProposeResult {
+  string block_hash = 1;
+}
+
+message DataAtNameQuery {
+  Par name  = 1;
+  int32 depth = 2;
+}
+
+message Par {
+  repeated Expr exprs = 1;
+}
+
+message Expr {
+  oneof expr_instance {
+    string g_string = 1;
+    int64  g_int    = 2;
+  }
+}
+
+message ListeningNameDataResponse {
+  oneof message {
+    DataAtNamePayload payload = 1;
+    ServiceError      error   = 2;
+  }
+}
+
+message DataAtNamePayload {
+  repeated DataWithBlockInfo block_info = 1;
+  int32 length                          = 2;
+}
+
+message DataWithBlockInfo {
+  repeated Par postBlockData = 1;
+  LightBlockInfo block       = 2;
+}
+
+message LightBlockInfo {
+  string block_hash  = 1;
+  int64  block_number = 2;
+}
+
+message ServiceError {
+  repeated string messages = 1;
+}
